@@ -1,105 +1,159 @@
+"""Clean a JSONL Verilog corpus and build tokenizer/pre-training datasets."""
+
+from __future__ import annotations
+
+import argparse
+import csv
 import json
 import re
-import os
-from tqdm import tqdm
+from collections import Counter
+from collections.abc import Iterable
+from pathlib import Path
 
-# ================= 配置 =================
-input_file = "D:/code/code generation/data/Second_Cleaning_Dataset.json"
-# 输出两个文件：
-# 1. 用于训练 Tokenizer 的纯文本文件
-tokenizer_corpus_file = "D:/code/code generation/data/verilog_corpus.txt"
-# 2. 用于训练模型的 CSV (包含 EOS)
-final_train_file = "D:/code/code generation/data/train_final_eos.csv"
+DEFAULT_BLACKLIST = (
+    "sky130",
+    "tsmc",
+    "smic",
+    "umc",
+    "gf180",
+    "dffe",
+    "dff",
+    "lut4",
+    "lut6",
+    "ibuf",
+    "obuf",
+    "bufg",
+    "vivado",
+    "quartus",
+    "qsys",
+    "nios",
+    "timescale",
+    "specify",
+    "endspecify",
+    "primitive",
+)
+EOS_TOKEN = "<|endoftext|>"
 
-TARGET_COUNT = 60000  # 提取 6 万条
 
-# ================= 黑名单 (拒绝网表和工艺库) =================
-BLACKLIST = [
-    "sky130", "tsmc", "smic", "umc", "gf180",
-    "dffe", "dff", "lut4", "lut6", "ibuf", "obuf", "bufg",
-    "vivado", "quartus", "qsys", "nios",
-    "timescale", "specify", "endspecify", "primitive"
-]
+def clean_code(
+    code: str,
+    *,
+    min_length: int = 50,
+    max_length: int = 10_000,
+    blacklist: Iterable[str] = DEFAULT_BLACKLIST,
+) -> str | None:
+    """Return normalized Verilog code or ``None`` when it fails quality filters."""
+    if not isinstance(code, str):
+        return None
 
-
-def clean_code(code):
-    # 1. 基础过滤
-    if len(code) < 50 or len(code) > 10000:
+    code = code.replace("\r\n", "\n").replace("\r", "\n")
+    if not min_length <= len(code) <= max_length:
         return None
 
     code_lower = code.lower()
-    for term in BLACKLIST:
-        if term in code_lower:
-            return None
+    if any(term.lower() in code_lower for term in blacklist):
+        return None
 
-    # 2. 去除网表特征 (大量逗号)
+    # A common netlist artefact: very many comma-separated cells and almost no
+    # statements. This is intentionally conservative and configurable in code.
     if code.count(",") > 50 and code.count(";") < 5:
         return None
 
-    # 3. 去除版权声明 (Copyright 头)
-    # 匹配以 // 开头，包含 Copyright 的行，直到空行
-    code = re.sub(r"//\s*Copyright[\s\S]*?\n\s*\n", "", code, flags=re.IGNORECASE)
-
-    # 4. 去除多余空行和制表符
-    # 将 Tab 替换为 4 个空格
+    code = re.sub(
+        r"//\s*Copyright[\s\S]*?\n\s*\n",
+        "",
+        code,
+        flags=re.IGNORECASE,
+    )
     code = code.replace("\t", "    ")
-    # 将连续 3 个以上的换行替换为 2 个 (保留段落感但不过分)
     code = re.sub(r"\n{3,}", "\n\n", code)
-
-    # 5. 去除非 ASCII 字符 (乱码)
-    # 只保留 ASCII 可打印字符和换行
-    code = re.sub(r'[^\x00-\x7F]+', '', code)
-
-    return code.strip()
+    code = re.sub(r"[^\x00-\x7F]+", "", code)
+    code = code.strip()
+    return code or None
 
 
-def process_data():
-    print("开始清洗并构建语料库...")
+def process_data(
+    input_file: Path,
+    tokenizer_corpus_file: Path,
+    final_train_file: Path,
+    *,
+    target_count: int = 60_000,
+    text_field: str = "text",
+) -> Counter:
+    """Process ``input_file`` and return auditable cleaning statistics."""
+    tokenizer_corpus_file.parent.mkdir(parents=True, exist_ok=True)
+    final_train_file.parent.mkdir(parents=True, exist_ok=True)
 
-    count = 0
-    import csv
+    stats: Counter = Counter()
+    with (
+        input_file.open("r", encoding="utf-8") as source,
+        tokenizer_corpus_file.open("w", encoding="utf-8", newline="\n") as corpus,
+        final_train_file.open("w", encoding="utf-8", newline="") as train_csv,
+    ):
+        writer = csv.DictWriter(train_csv, fieldnames=["content"])
+        writer.writeheader()
 
-    # 打开文件准备写入
-    f_txt = open(tokenizer_corpus_file, "w", encoding="utf-8")
-    f_csv = open(final_train_file, "w", newline="", encoding="utf-8")
-    writer = csv.writer(f_csv)
-    writer.writerow(["content"])  # 只需要 content 列，自回归训练不需要 instruction/output 分离
-
-    with open(input_file, "r", encoding="utf-8") as f:
-        for line in f:
-            if count >= TARGET_COUNT:
+        for line_number, line in enumerate(source, start=1):
+            if stats["accepted"] >= target_count:
                 break
+            stats["seen"] += 1
+
             try:
-                data = json.loads(line)
-                raw_code = data.get("text", "")
-
-                # 清洗
-                cleaned_code = clean_code(raw_code)
-                if not cleaned_code:
-                    continue
-
-                # === 关键步骤：添加 EOS Token ===
-                # 这告诉模型：“这个模块结束了，后面是下一个文件，不要强行找逻辑联系”
-                # 我们使用标准的 GPT-2 EOS 符号
-                final_text = cleaned_code + "\n<|endoftext|>\n"
-
-                # 写入 Tokenizer 训练语料 (纯文本)
-                f_txt.write(final_text)
-
-                # 写入模型训练数据 (CSV)
-                writer.writerow([final_text])
-
-                count += 1
-                if count % 5000 == 0:
-                    print(f"已处理 {count} 条...")
-
-            except Exception:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                stats["invalid_json"] += 1
                 continue
 
-    f_txt.close()
-    f_csv.close()
-    print(f"完成！\nTokenizer 语料: {tokenizer_corpus_file}\n训练数据: {final_train_file}")
+            cleaned = clean_code(record.get(text_field, ""))
+            if cleaned is None:
+                stats["filtered"] += 1
+                continue
+
+            final_text = f"{cleaned}\n{EOS_TOKEN}\n"
+            corpus.write(final_text)
+            writer.writerow({"content": final_text})
+            stats["accepted"] += 1
+
+            if stats["accepted"] % 5_000 == 0:
+                print(f"Accepted {stats['accepted']:,} samples (line {line_number:,}).")
+
+    return stats
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, default=Path("data/raw/verilog.jsonl"))
+    parser.add_argument(
+        "--tokenizer-corpus",
+        type=Path,
+        default=Path("data/processed/verilog_corpus.txt"),
+    )
+    parser.add_argument(
+        "--train-csv",
+        type=Path,
+        default=Path("data/processed/pretrain.csv"),
+    )
+    parser.add_argument("--target-count", type=int, default=60_000)
+    parser.add_argument("--text-field", default="text")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if not args.input.exists():
+        raise FileNotFoundError(f"Input dataset not found: {args.input}")
+
+    stats = process_data(
+        args.input,
+        args.tokenizer_corpus,
+        args.train_csv,
+        target_count=args.target_count,
+        text_field=args.text_field,
+    )
+    print("Cleaning complete:", dict(stats))
+    print(f"Tokenizer corpus: {args.tokenizer_corpus}")
+    print(f"Pre-training CSV: {args.train_csv}")
 
 
 if __name__ == "__main__":
-    process_data()
+    main()

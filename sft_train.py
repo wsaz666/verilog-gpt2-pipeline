@@ -1,191 +1,183 @@
-import os
-import torch
-import numpy as np
-import sacrebleu
-from datasets import load_dataset
-from transformers import (
-    GPT2LMHeadModel,
-    GPT2TokenizerFast,
-    TrainingArguments,
-    Trainer,
-    DataCollatorForLanguageModeling
-)
+"""Instruction-tune the pre-trained GPT-2 model for Verilog generation."""
 
-# ================= 1. 全局配置与资源加载 =================
-# 为了防止 Windows 多进程报错，我们将 tokenizer 在全局加载
-# 这样子进程 import 脚本时也能直接获取到 tokenizer 对象
-tokenizer_path = "./verilog_tokenizer_32k"
-model_stage1_path = "./verilog_gpt2_stage1_pretrain/checkpoint-8595"
-dataset_path = "D:/code/code generation/data/train_platinum_distilled.csv"
-output_dir = "./verilog_gpt2_stage2_sft"
+from __future__ import annotations
 
-print(f"正在加载分词器: {tokenizer_path} ...")
-try:
-    tokenizer = GPT2TokenizerFast.from_pretrained(tokenizer_path)
-    tokenizer.pad_token = "<|padding|>"
-    tokenizer.eos_token = "<|endoftext|>"
-except Exception as e:
-    print(f"⚠️ 全局分词器加载警告: {e}")
-    tokenizer = None
-
-# ================= 2. 核心函数 (定义在全局) =================
-
-def preprocess_function(examples, tokenizer):
-    # 注意：这里接收通过 fn_kwargs 传入的 tokenizer
-    inputs = examples["instruction"]
-    outputs = examples["output"]
-
-    new_texts = []
-    for inst, out in zip(inputs, outputs):
-        # SFT 格式: <instruction>: ... \n <output>: ... <|endoftext|>
-        text = f"<instruction>: {inst}\n<output>: {out}{tokenizer.eos_token}"
-        new_texts.append(text)
-
-    return tokenizer(
-        new_texts,
-        truncation=True,
-        max_length=1024,
-    )
+import argparse
+from pathlib import Path
 
 
-def preprocess_logits_for_metrics(logits, labels):
-    """
-    显存优化：在 GPU 上即时将 Logits 降维为 Token ID。
-    """
+def format_prompt(instruction: str) -> str:
+    return f"<instruction>: {instruction.strip()}\n<output>:"
+
+
+def tokenize_sft_batch(examples, tokenizer, max_length: int):
+    """Tokenize samples and mask prompt tokens from the language-model loss."""
+    input_ids_batch = []
+    attention_masks = []
+    labels_batch = []
+
+    for instruction, output in zip(examples["instruction"], examples["output"]):
+        prompt = format_prompt(instruction)
+        full_text = f"{prompt}{output.strip()}{tokenizer.eos_token}"
+        encoded = tokenizer(
+            full_text,
+            truncation=True,
+            max_length=max_length,
+            add_special_tokens=False,
+        )
+        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        labels = encoded["input_ids"].copy()
+        prompt_length = min(len(prompt_ids), len(labels))
+        labels[:prompt_length] = [-100] * prompt_length
+
+        input_ids_batch.append(encoded["input_ids"])
+        attention_masks.append(encoded["attention_mask"])
+        labels_batch.append(labels)
+
+    return {
+        "input_ids": input_ids_batch,
+        "attention_mask": attention_masks,
+        "labels": labels_batch,
+    }
+
+
+def preprocess_logits_for_metrics(logits, _labels):
     if isinstance(logits, tuple):
         logits = logits[0]
     return logits.argmax(dim=-1)
 
 
 def compute_metrics(eval_preds):
-    preds, labels = eval_preds
+    """Compute next-token accuracy over answer tokens only."""
+    import numpy as np
 
-    # ================= 修复开始 =================
-    # 1. 如果 preds 是元组（有些模型会输出 tuple），取第一个元素
-    if isinstance(preds, tuple):
-        preds = preds[0]
+    predictions, labels = eval_preds
+    if isinstance(predictions, tuple):
+        predictions = predictions[0]
 
-    # 2. 【关键修复】将预测结果中的 -100 替换为 pad_token_id
-    # Trainer 会在 batch 对齐时自动填入 -100，这会导致 tokenizer 报错！
-    preds = np.where(preds != -100, preds, tokenizer.pad_token_id)
-
-    # 3. 将标签中的 -100 也替换为 pad_token_id (为了解码不报错)
-    labels = np.where(labels != -100, labels, tokenizer.pad_token_id)
-    # ================= 修复结束 =================
-
-    # 解码
-    decoded_preds = tokenizer.batch_decode(preds, skip_special_tokens=True)
-    decoded_labels = tokenizer.batch_decode(labels, skip_special_tokens=True)
-
-    # 去除空格
-    decoded_preds = [pred.strip() for pred in decoded_preds]
-    decoded_labels = [[label.strip()] for label in decoded_labels]
-
-    result = {}
-
-    # === BLEU 计算 (使用原生 sacrebleu) ===
-    import sacrebleu
-    try:
-        # 简单打印一条看看，确保解码正常
-        # print(f"[Debug] Pred: {decoded_preds[0][:50]}...")
-
-        # sacrebleu.corpus_bleu 需要 references 是 [[ref1_a, ref2_a], [ref1_b, ref2_b]]
-        # 我们只有单参考，所以需要转置一下： [decoded_labels_clean] -> [[label1, label2, ...]]
-        # 注意：decoded_labels 目前是 [['label1'], ['label2']]
-        # 我们需要把它变成 [['label1', 'label2', ...]] 的形式给 corpus_bleu
-
-        # 修正 references 的格式
-        refs = [[l[0] for l in decoded_labels]]
-
-        bleu = sacrebleu.corpus_bleu(decoded_preds, refs)
-        result["bleu"] = bleu.score
-    except Exception as e:
-        print(f"⚠️ BLEU 计算报错: {e}")
-        result["bleu"] = 0.0
-    # ======================================
-
-    # 计算 Token Accuracy
-    mask = labels != tokenizer.pad_token_id
-    correct = (preds == labels) & mask
-    accuracy = correct.sum() / mask.sum() if mask.sum() > 0 else 0
-    result["token_accuracy"] = accuracy
-
-    return result
+    shifted_predictions = predictions[:, :-1]
+    shifted_labels = labels[:, 1:]
+    mask = shifted_labels != -100
+    if not np.any(mask):
+        return {"answer_token_accuracy": 0.0}
+    accuracy = (shifted_predictions[mask] == shifted_labels[mask]).mean()
+    return {"answer_token_accuracy": float(accuracy)}
 
 
-# ================= 3. 主程序入口 =================
-if __name__ == "__main__":
-    # 显卡检查
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tokenizer", type=Path, default=Path("artifacts/tokenizer"))
+    parser.add_argument("--model", type=Path, default=Path("artifacts/pretrain/final"))
+    parser.add_argument("--dataset", type=Path, default=Path("data/processed/sft.csv"))
+    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/sft"))
+    parser.add_argument("--max-length", type=int, default=1024)
+    parser.add_argument("--epochs", type=float, default=3.0)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--gradient-accumulation", type=int, default=8)
+    parser.add_argument("--learning-rate", type=float, default=5e-5)
+    parser.add_argument("--eval-ratio", type=float, default=0.05)
+    parser.add_argument("--num-proc", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
+    parser.add_argument("--resume-from-checkpoint")
+    return parser.parse_args()
 
-    # 二次检查 Tokenizer
-    if tokenizer is None:
-        print("❌ 分词器未正确加载，程序退出。")
-        exit()
 
-    # --- 加载模型 ---
-    print(f"正在加载阶段一模型: {model_stage1_path} ...")
-    try:
-        model = GPT2LMHeadModel.from_pretrained(model_stage1_path)
-        model.to(device)
-        print("✅ 模型加载成功！")
-    except Exception as e:
-        print(f"❌ 模型加载失败: {e}")
-        exit()
+def main() -> None:
+    args = parse_args()
 
-    # --- 数据处理 ---
-    print(f"正在加载数据: {dataset_path} ...")
-    dataset = load_dataset("csv", data_files=dataset_path)["train"]
-
-    print("正在构建对话数据...")
-    # Windows 下使用 map 且 num_proc > 1 时，
-    # 调用的函数 preprocess_function 必须是全局定义的
-    tokenized_dataset = dataset.map(
-        preprocess_function,
-        batched=True,
-        num_proc=4,
-        remove_columns=dataset.column_names,
-        fn_kwargs={"tokenizer": tokenizer}  # 【关键】显式传递 tokenizer
+    import torch
+    from datasets import load_dataset
+    from transformers import (
+        DataCollatorForSeq2Seq,
+        GPT2LMHeadModel,
+        GPT2TokenizerFast,
+        Trainer,
+        TrainingArguments,
+        set_seed,
     )
 
-    split = tokenized_dataset.train_test_split(test_size=2000, seed=42)
-    train_dataset = split["train"]
-    eval_dataset = split["test"]
+    from pre_train import precision_flags
 
-    # --- 训练配置 ---
+    for label, path in (
+        ("tokenizer", args.tokenizer),
+        ("pre-trained model", args.model),
+        ("SFT dataset", args.dataset),
+    ):
+        if not path.exists():
+            raise FileNotFoundError(f"{label} not found: {path}")
+    if not 0 < args.eval_ratio < 1:
+        raise ValueError("--eval-ratio must be between 0 and 1.")
+
+    set_seed(args.seed)
+    tokenizer = GPT2TokenizerFast.from_pretrained(str(args.tokenizer))
+    tokenizer.pad_token = "<|padding|>"
+    tokenizer.eos_token = "<|endoftext|>"
+    tokenizer.padding_side = "right"
+    model = GPT2LMHeadModel.from_pretrained(str(args.model))
+    model.config.use_cache = False
+    model.gradient_checkpointing_enable()
+
+    dataset = load_dataset("csv", data_files=str(args.dataset))["train"]
+    required = {"instruction", "output"}
+    if not required.issubset(dataset.column_names):
+        raise ValueError(f"SFT CSV must contain columns: {sorted(required)}")
+    if len(dataset) < 2:
+        raise ValueError("At least two samples are required for a train/eval split.")
+
+    tokenized = dataset.map(
+        tokenize_sft_batch,
+        batched=True,
+        num_proc=args.num_proc,
+        remove_columns=dataset.column_names,
+        fn_kwargs={"tokenizer": tokenizer, "max_length": args.max_length},
+        desc="Tokenizing instruction data",
+    )
+    split = tokenized.train_test_split(test_size=args.eval_ratio, seed=args.seed)
+    fp16, bf16 = precision_flags(torch, args.precision)
     training_args = TrainingArguments(
-        output_dir=output_dir,
-        overwrite_output_dir=True,
-        num_train_epochs=3,
-        per_device_train_batch_size=4,
-        gradient_accumulation_steps=8,
-        learning_rate=5e-5,
+        output_dir=str(args.output_dir),
+        overwrite_output_dir=not bool(args.resume_from_checkpoint),
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation,
+        learning_rate=args.learning_rate,
         lr_scheduler_type="cosine",
         warmup_ratio=0.03,
-        fp16=True,
+        fp16=fp16,
+        bf16=bf16,
         logging_steps=50,
         save_strategy="epoch",
         eval_strategy="epoch",
         save_total_limit=2,
-        report_to="none"
+        report_to="none",
+        seed=args.seed,
+        data_seed=args.seed,
     )
-
-    data_collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
-
-    # --- 初始化 Trainer ---
+    collator = DataCollatorForSeq2Seq(
+        tokenizer=tokenizer,
+        model=model,
+        padding=True,
+        label_pad_token_id=-100,
+        return_tensors="pt",
+    )
     trainer = Trainer(
         model=model,
         args=training_args,
-        train_dataset=train_dataset,
-        eval_dataset=eval_dataset,
-        data_collator=data_collator,
+        train_dataset=split["train"],
+        eval_dataset=split["test"],
+        data_collator=collator,
         tokenizer=tokenizer,
         preprocess_logits_for_metrics=preprocess_logits_for_metrics,
-        compute_metrics=compute_metrics
+        compute_metrics=compute_metrics,
     )
+    trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
+    final_dir = args.output_dir / "final"
+    trainer.save_model(str(final_dir))
+    tokenizer.save_pretrained(str(final_dir))
+    print(f"Instruction-tuned model saved to {final_dir}.")
 
-    # --- 开始训练 ---
-    print("🚀 开始阶段二指令微调 (SFT)...")
-    trainer.train()
-    print("🎉 完成！")
+
+if __name__ == "__main__":
+    main()

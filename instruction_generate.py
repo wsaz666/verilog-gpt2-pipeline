@@ -1,159 +1,189 @@
+"""Create an instruction-tuning dataset from cleaned Verilog code."""
+
+from __future__ import annotations
+
+import argparse
 import asyncio
-import os
 import csv
-from openai import AsyncOpenAI
-from tqdm import tqdm  # 使用最标准的 tqdm
+import hashlib
+import os
+from dataclasses import dataclass
+from pathlib import Path
 
-# ================= 配置 =================
-API_KEY = "***REMOVED***"  # 【请填入你的 Key】
-BASE_URL = "https://api.siliconflow.cn/v1"
-MODEL_NAME = "Qwen/Qwen2.5-Coder-7B-Instruct"  # 推荐用这个免费且强力的代码模型
-
-# 输入输出文件路径
-INPUT_FILE = "D:/code/code generation/data/train_final_eos.csv"
-OUTPUT_FILE = "D:/code/code generation/data/train_platinum_distilled.csv"
-
-CONCURRENCY_LIMIT = 5  # 并发数
-TARGET_COUNT = 60000
-
-# ================= 系统 Prompt =================
-SYSTEM_PROMPT = """
-你是一位资深的芯片设计专家。我会给你一段 Verilog 代码。
-请你为这段代码编写一个详细的“指令 (Instruction)”。
-要求：
-1. 提取模块名称。
-2. 清晰列出所有的输入(Input)和输出(Output)端口。
-3. 简要描述模块的功能逻辑。
-4. 只输出指令内容，不要输出其他废话。
-5. 使用英文撰写。
-"""
-
-aclient = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
-sem = asyncio.Semaphore(CONCURRENCY_LIMIT)
+SYSTEM_PROMPT = """You are a senior FPGA/ASIC design engineer.
+Given a Verilog module, write one precise English implementation instruction.
+Include the module name, input/output ports, and intended behavior.
+Return only the instruction; do not repeat the source code."""
 
 
-async def generate_instruction(code):
-    """
-    核心修改点：
-    不仅返回生成的 instruction，还把输入的 code 原样返回。
-    这样在异步乱序完成时，我们可以把它们重新对应起来。
-    """
-    async with sem:
-        try:
-            response = await aclient.chat.completions.create(
-                model=MODEL_NAME,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Code:\n{code}"}
-                ],
-                temperature=0.2,
-                max_tokens=200
-            )
-            # 返回 (结果, 原始代码)
-            return response.choices[0].message.content.strip(), code
-        except Exception as e:
-            # 打印错误方便调试 (可选)
-            # print(f"Error: {e}")
-            return None, code
+@dataclass(frozen=True)
+class Sample:
+    sample_id: str
+    code: str
 
 
-async def main():
-    # ================= 1. 读取 CSV 并清洗 =================
-    print(f"正在读取文件: {INPUT_FILE} ...")
-    data_list = []
+def make_sample_id(code: str) -> str:
+    """Return a stable content ID used for deduplication and safe resume."""
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
-    # 防止大字段报错
-    csv.field_size_limit(1000000)
 
-    if not os.path.exists(INPUT_FILE):
-        print(f"❌ 错误：找不到文件 {INPUT_FILE}")
-        return
-
-    with open(INPUT_FILE, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        try:
-            headers = next(reader, None)  # 跳过表头
-        except StopIteration:
-            pass  # 空文件
+def load_samples(input_file: Path, target_count: int) -> list[Sample]:
+    samples: list[Sample] = []
+    seen: set[str] = set()
+    with input_file.open("r", encoding="utf-8", newline="") as source:
+        reader = csv.DictReader(source)
+        if not reader.fieldnames:
+            raise ValueError(f"CSV has no header: {input_file}")
+        content_field = "content" if "content" in reader.fieldnames else reader.fieldnames[0]
 
         for row in reader:
-            if len(data_list) >= TARGET_COUNT: break
-            if not row: continue
+            code = (row.get(content_field) or "").replace("<|endoftext|>", "").strip()
+            if not 20 < len(code) <= 6_000:
+                continue
+            sample_id = make_sample_id(code)
+            if sample_id in seen:
+                continue
+            seen.add(sample_id)
+            samples.append(Sample(sample_id=sample_id, code=code))
+            if len(samples) >= target_count:
+                break
+    return samples
 
-            raw_text = row[0]
 
-            # 清洗 EOS 标记
-            clean_code = raw_text.replace("\n<|endoftext|>\n", "").replace("<|endoftext|>", "").strip()
+def load_processed_ids(output_file: Path) -> set[str]:
+    """Load completed IDs; output order never affects resume correctness."""
+    if not output_file.exists():
+        return set()
+    with output_file.open("r", encoding="utf-8", newline="") as source:
+        reader = csv.DictReader(source)
+        if not reader.fieldnames or "sample_id" not in reader.fieldnames:
+            raise ValueError(
+                f"{output_file} uses the legacy format. Move it aside or add a sample_id column."
+            )
+        return {row["sample_id"] for row in reader if row.get("sample_id")}
 
-            if len(clean_code) > 20:
-                data_list.append(clean_code)
 
-    print(f"有效代码条数: {len(data_list)}")
+async def generate_instruction(
+    client,
+    sample: Sample,
+    *,
+    model: str,
+    semaphore: asyncio.Semaphore,
+    retries: int,
+) -> tuple[Sample, str | None, str | None]:
+    async with semaphore:
+        for attempt in range(retries + 1):
+            try:
+                response = await client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": f"Verilog:\n{sample.code}"},
+                    ],
+                    temperature=0.2,
+                    max_tokens=240,
+                )
+                instruction = response.choices[0].message.content.strip()
+                return sample, instruction, None
+            except Exception as exc:  # noqa: BLE001 - providers expose different SDK errors.
+                if attempt >= retries:
+                    return sample, None, str(exc)
+                await asyncio.sleep(2**attempt)
+    return sample, None, "unreachable"
 
-    # ================= 2. 检查断点续传 =================
-    processed_count = 0
-    if os.path.exists(OUTPUT_FILE):
-        try:
-            with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
-                reader = csv.reader(f)
-                processed_count = sum(1 for _ in reader) - 1
-        except:
-            processed_count = 0
 
-    if processed_count < 0: processed_count = 0
-    print(f"跳过已处理的前 {processed_count} 条...")
+async def run_generation(args: argparse.Namespace) -> None:
+    try:
+        from openai import AsyncOpenAI
+    except ImportError as exc:
+        raise RuntimeError("Install project dependencies before generating data.") from exc
 
-    # ================= 3. 异步处理循环 =================
-    mode = "a" if os.path.exists(OUTPUT_FILE) and processed_count > 0 else "w"
-    f_out = open(OUTPUT_FILE, mode, newline="", encoding="utf-8")
-    writer = csv.writer(f_out)
+    api_key = os.getenv(args.api_key_env)
+    if not api_key:
+        raise RuntimeError(f"Set {args.api_key_env} before running this command.")
+    if not args.input.exists():
+        raise FileNotFoundError(f"Input dataset not found: {args.input}")
 
-    if mode == "w":
-        writer.writerow(["instruction", "output"])
+    samples = load_samples(args.input, args.target_count)
+    processed_ids = load_processed_ids(args.output)
+    pending = [sample for sample in samples if sample.sample_id not in processed_ids]
+    print(
+        f"Loaded {len(samples):,} unique samples; "
+        f"{len(processed_ids):,} complete; {len(pending):,} pending."
+    )
 
-    tasks = []
-    batch_size = 50
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not args.output.exists()
+    client = AsyncOpenAI(api_key=api_key, base_url=args.base_url)
+    semaphore = asyncio.Semaphore(args.concurrency)
+    failures = 0
 
-    print("🚀 开始处理...")
+    with args.output.open("a", encoding="utf-8", newline="") as destination:
+        writer = csv.DictWriter(
+            destination,
+            fieldnames=["sample_id", "instruction", "output"],
+        )
+        if write_header:
+            writer.writeheader()
 
-    for i, code in enumerate(data_list):
-        # 跳过已处理
-        if i < processed_count:
-            continue
+        for offset in range(0, len(pending), args.batch_size):
+            batch = pending[offset : offset + args.batch_size]
+            results = await asyncio.gather(
+                *[
+                    generate_instruction(
+                        client,
+                        sample,
+                        model=args.model,
+                        semaphore=semaphore,
+                        retries=args.retries,
+                    )
+                    for sample in batch
+                ]
+            )
+            for sample, instruction, error in results:
+                if instruction:
+                    writer.writerow(
+                        {
+                            "sample_id": sample.sample_id,
+                            "instruction": instruction,
+                            "output": sample.code,
+                        }
+                    )
+                else:
+                    failures += 1
+                    print(f"Generation failed for {sample.sample_id[:12]}: {error}")
+            destination.flush()
+            completed = min(offset + len(batch), len(pending))
+            print(f"Processed {completed:,}/{len(pending):,} pending samples.")
 
-        # 跳过过长的代码
-        if len(code) > 6000: continue
+    print(f"Dataset saved to {args.output}; failures={failures}.")
 
-        # 创建任务
-        task = asyncio.create_task(generate_instruction(code))
-        tasks.append(task)
 
-        # 凑够一批，或者到最后一条了，开始执行
-        if len(tasks) >= batch_size or i == len(data_list) - 1:
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, default=Path("data/processed/pretrain.csv"))
+    parser.add_argument("--output", type=Path, default=Path("data/processed/sft.csv"))
+    parser.add_argument("--target-count", type=int, default=60_000)
+    parser.add_argument("--batch-size", type=int, default=50)
+    parser.add_argument("--concurrency", type=int, default=5)
+    parser.add_argument("--retries", type=int, default=3)
+    parser.add_argument(
+        "--base-url",
+        default=os.getenv("LLM_BASE_URL", "https://api.siliconflow.cn/v1"),
+    )
+    parser.add_argument(
+        "--model",
+        default=os.getenv("LLM_MODEL", "Qwen/Qwen2.5-Coder-7B-Instruct"),
+    )
+    parser.add_argument("--api-key-env", default="LLM_API_KEY")
+    return parser.parse_args()
 
-            # === 【关键修复】使用 asyncio.as_completed + tqdm ===
-            # 这种写法兼容性最好，不会报 'await' 错误
-            for f in tqdm(asyncio.as_completed(tasks), total=len(tasks), desc=f"Batch {i // batch_size}"):
-                # 获取结果（因为我们修改了函数，现在它返回两个值）
-                result, original_code = await f
 
-                if result:
-                    writer.writerow([result, original_code])
-
-            # 这一批处理完，立即刷入硬盘
-            f_out.flush()
-            tasks = []  # 清空任务列表
-
-    f_out.close()
-    print("🎉 所有数据处理完成！")
+def main() -> None:
+    asyncio.run(run_generation(parse_args()))
 
 
 if __name__ == "__main__":
-    # Windows 必须加这一行
-    if os.name == 'nt':
+    if os.name == "nt":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\n🛑 用户手动停止脚本。")
+    main()
