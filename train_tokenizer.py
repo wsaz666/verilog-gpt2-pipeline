@@ -1,50 +1,67 @@
-import os
-from tokenizers import ByteLevelBPETokenizer
-from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+"""Train a byte-level BPE tokenizer for Verilog source code."""
 
-# ================= 配置 =================
-corpus_file = "D:/code/code generation/data/verilog_corpus.txt"
-tokenizer_save_dir = "./verilog_tokenizer_32k"
+from __future__ import annotations
 
-# 词表大小：32k (相比 Qwen 的 150k，减少了 80% 的 Embedding 参数)
-# 这样我们可以把参数量用在增加层数上
-VOCAB_SIZE = 32000
+import argparse
+from pathlib import Path
+
+SPECIAL_TOKENS = ["<|endoftext|>", "<|padding|>"]
 
 
-def train_tokenizer():
-    print(f"正在训练 Verilog 专用分词器 (Vocab={VOCAB_SIZE})...")
-
-    # 使用 BPE 算法
-    tokenizer = ByteLevelBPETokenizer()
-
-    # 训练
-    tokenizer.train(
-        files=[corpus_file],
-        vocab_size=VOCAB_SIZE,
-        min_frequency=2,  # 出现少于2次的词丢弃
-        special_tokens=["<|endoftext|>", "<|padding|>"]
-    )
-
-    # 保存
-    if not os.path.exists(tokenizer_save_dir):
-        os.makedirs(tokenizer_save_dir)
-    tokenizer.save_model(tokenizer_save_dir)
-
-    print("分词器训练完成！")
-
-    # 将其转换为 Transformers 格式并验证
+def train_tokenizer(
+    corpus_file: Path,
+    save_dir: Path,
+    *,
+    vocab_size: int = 32_000,
+    min_frequency: int = 2,
+) -> None:
+    from tokenizers import ByteLevelBPETokenizer
     from transformers import GPT2TokenizerFast
-    # 手动加载，确保 EOS token 正确
-    fast_tokenizer = GPT2TokenizerFast.from_pretrained(tokenizer_save_dir)
+
+    if not corpus_file.exists():
+        raise FileNotFoundError(f"Tokenizer corpus not found: {corpus_file}")
+
+    save_dir.mkdir(parents=True, exist_ok=True)
+    tokenizer = ByteLevelBPETokenizer()
+    tokenizer.train(
+        files=[str(corpus_file)],
+        vocab_size=vocab_size,
+        min_frequency=min_frequency,
+        special_tokens=SPECIAL_TOKENS,
+    )
+    tokenizer.save_model(str(save_dir))
+
+    fast_tokenizer = GPT2TokenizerFast.from_pretrained(str(save_dir))
     fast_tokenizer.pad_token = "<|padding|>"
     fast_tokenizer.eos_token = "<|endoftext|>"
-    fast_tokenizer.save_pretrained(tokenizer_save_dir)
-    print(f"Transformers 格式分词器已保存至: {tokenizer_save_dir}")
+    fast_tokenizer.bos_token = fast_tokenizer.eos_token
+    fast_tokenizer.save_pretrained(str(save_dir))
+
+    print(f"Tokenizer saved to {save_dir} (vocab={len(fast_tokenizer):,}).")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        default=Path("data/processed/verilog_corpus.txt"),
+    )
+    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/tokenizer"))
+    parser.add_argument("--vocab-size", type=int, default=32_000)
+    parser.add_argument("--min-frequency", type=int, default=2)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    train_tokenizer(
+        args.corpus,
+        args.output_dir,
+        vocab_size=args.vocab_size,
+        min_frequency=args.min_frequency,
+    )
+
 
 if __name__ == "__main__":
-    # 1. 先训练分词器
-    if os.path.exists(corpus_file):
-        train_tokenizer()
-    else:
-        print(f"错误：找不到语料文件 {corpus_file}，请先运行清洗脚本！")
-        exit()
+    main()
